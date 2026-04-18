@@ -1,0 +1,15 @@
+# Read about fixtures at https://api.rubyonrails.org/classes/ActiveRecord/FixtureSet.html
+
+one:
+  email: MyString
+  password_digest: MyString
+  otp_secret: MyString
+  otp_enabled: false
+  last_otp_at: 1
+
+two:
+  email: MyString
+  password_digest: MyString
+  otp_secret: MyString
+  otp_enabled: false
+  last_otp_at: 1
