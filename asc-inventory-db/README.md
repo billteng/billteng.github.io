@@ -11,10 +11,19 @@ optimization.
 - `sql/003_case_costing.sql` — per-case estimate, labor rate, margin, and actual-cost tables.
 - `sql/004_staffing_cost_optimization.sql` — individual staff rates, credentials, and candidate team options.
 - `sql/005_internal_scheduler.sql` — operating-room calendars, staff availability, time-off, reservations, and internal scheduling options.
+- `sql/006_security_authorization.sql` — OIDC identity links, RBAC permissions, access/authentication audit, data classifications, retention, and incident metadata.
 - `sql/003_demo_data.sql` — deterministic fictitious tenant, surgeon, case, inventory, and AI demo records.
+- `scripts/generate_synthetic_data.py` — emits deterministic synthetic surgery data as SQL.
+- `scripts/validate_synthetic_patterns.py` — checks generated case count and known surgeon/item use patterns against MariaDB.
 - `docker-compose.yml` — local MariaDB service; initializes schema and lookups on first startup.
 - `.env.example` — environment-variable template for local Compose use.
 - `DATA_DICTIONARY.md` — definitions for every table and column, including lookup tables.
+- `PRODUCTION_DESIGN.md` — production target architecture, current IONOS shared-hosting boundary, security gaps, and recovery gates.
+
+**Hosting boundary:** the current IONOS shared-hosting plan is for synthetic/demo
+data only. Do not place real patient-linked schedules or case data there.
+Review [PRODUCTION_DESIGN.md](./PRODUCTION_DESIGN.md) before selecting a
+PHI-capable production environment.
 
 ## Run with Docker Compose
 
@@ -30,10 +39,10 @@ docker-compose ps
 
 The service binds to `127.0.0.1` only. On the first start, the MariaDB image
 executes the mounted SQL files in filename order, creating all tables and
-inserting lookup rows, including the case-costing schema. Initialization
-scripts run only when the data volume is empty; restarting preserves the
-database and does not re-seed it. To change the host port, set `MARIADB_PORT`
-in `.env`.
+inserting lookup rows, including costing, scheduling, security, and
+authorization structures. Initialization scripts run only when the data volume
+is empty; restarting preserves the database and does not re-seed it. To change
+the host port, set `MARIADB_PORT` in `.env`.
 
 If the database volume already exists, apply the additive costing migration
 once:
@@ -74,6 +83,18 @@ the option marked `stale`, since it was not checked by the internal scheduler.
 Review active cases with missing end times and add their support-staff
 reservations before relying on conflict checks.
 
+Apply the security/authorization migration once after the internal scheduler
+migration:
+
+```sh
+docker-compose exec -T db sh -c \
+  'mariadb -u"$MARIADB_USER" -p"$MARIADB_PASSWORD" asc_inventory' \
+  < sql/006_security_authorization.sql
+```
+
+This adds role permissions and security metadata; it does not configure an
+identity provider, MFA, database encryption, or audit-log immutability.
+
 ## Create the database
 
 Run the SQL files in order with an account permitted to create a database:
@@ -85,11 +106,13 @@ mariadb -u <database-user> -p asc_inventory < sql/003_case_costing.sql
 mariadb -u <database-user> -p asc_inventory < sql/003_demo_data.sql
 mariadb -u <database-user> -p asc_inventory < sql/004_staffing_cost_optimization.sql
 mariadb -u <database-user> -p asc_inventory < sql/005_internal_scheduler.sql
+mariadb -u <database-user> -p asc_inventory < sql/006_security_authorization.sql
 ```
 
 For manual setup, apply `003_case_costing.sql` before the demo seed, then apply
-`004_staffing_cost_optimization.sql` and `005_internal_scheduler.sql`.
-Compose runs scripts in filename order during fresh initialization.
+`004_staffing_cost_optimization.sql`, `005_internal_scheduler.sql`, and
+`006_security_authorization.sql`. Compose runs schema SQL files in filename
+order during fresh initialization.
 
 The schema targets MariaDB 10.6+ with InnoDB. Table and selected column comments
 are also embedded in the SQL. The initial lookup seed is intended for a fresh
@@ -192,6 +215,99 @@ inserting reservations. Weekly hours use facility-local time and the
 facility's IANA time zone; case and reservation instants are UTC. This
 foundation does not replace credentialing workflows or clinical judgment.
 
+## Synthetic 500-case dataset
+
+The generator creates a separate synthetic tenant and exactly 500 completed,
+fictitious cases with eight fictitious surgeons, four procedures, six supply
+items, preference-card expectations, and item usage events. It creates no real
+patient or staff identities. The fixed default seed is `20251227`; output is
+repeatable and safe to re-run for the same generated IDs (existing rows are
+ignored rather than overwritten). Weekday case slots are generated in the
+synthetic facility's local time zone and persisted as UTC.
+
+After the Compose database is healthy, from this directory run:
+
+```sh
+python3 scripts/generate_synthetic_data.py \
+  | docker-compose exec -T db sh -c \
+    'mariadb -u"$MARIADB_USER" -p"$MARIADB_PASSWORD" asc_inventory'
+python3 scripts/validate_synthetic_patterns.py
+```
+
+Two intentional, stable patterns are embedded to prove the comparison path:
+surgeons 01 and 02 use one more glove unit than their card expects on every
+case; surgeons 03 and 04 use one fewer gauze unit than expected on every case.
+The validator checks all 500 cases, 3,000 case-item summaries, and these
+surgeon/item averages in the stored tables. Other item use includes seeded
+variation. Do not use synthetic records for clinical or staffing decisions.
+Changing the generator seed does not overwrite already inserted case IDs; use
+a disposable database when testing a different seed.
+
+## HIPAA/security readiness
+
+The schema provides database structures that support safeguards: external
+identity-provider subject mapping without password/token storage,
+facility-scoped role/permission assignments, access/authentication audit
+metadata, data classification, retention/disposition evidence, and restricted
+incident references. Existing schedules, case-linked supply data, chat, and
+AI snapshots are classified as sensitive because they may contain or reveal
+PHI.
+
+**This project is not production-ready or HIPAA-compliant solely because these
+tables exist.** HIPAA readiness is an organization-wide legal, administrative,
+physical, and technical program and requires a qualified privacy/security
+review. Before real PHI is used, at minimum:
+
+- Integrate a vetted OIDC/SAML identity provider, enforce MFA, lifecycle
+  provisioning/deprovisioning, and verify its signed issuer/audience/claims.
+  `users`, `user_identities`, memberships, and permissions store identity and
+  authorization metadata; they do not authenticate users or enforce grants.
+- Enforce tenant/facility and permission checks in every API and data query;
+  enforce least-privilege DB accounts, separate audit-writing access, and
+  prevent application identities from altering/deleting audit evidence.
+- Configure and test TLS in transit and encryption at rest for database files,
+  backups, replicas, and logs; manage and rotate encryption keys in a separate
+  KMS/HSM. The local Compose service intentionally does not configure these.
+- Deliver access and authentication events to a protected, monitored,
+  tamper-resistant audit service/SIEM with approved retention, incident
+  response, and periodic access reviews. Database tables alone are mutable by
+  sufficiently privileged operators.
+- Approve data-retention rules and deletion/de-identification jobs, legal
+  holds, backup expiry, disaster recovery, and breach response operationally;
+  verify the recorded disposition events against actual deletion.
+- Review vendors and any LLM/data processor for permitted use and required
+  agreements (including BAAs where applicable); minimize prompt content and
+  verify no PHI is sent to unapproved systems.
+- Complete risk analysis, workforce training, policies, physical safeguards,
+  monitoring, penetration testing, and validation with qualified counsel and
+  security/privacy officers.
+
+Keep demo and generated records in a non-production environment. The `details`
+and JSON fields in messages, audit, and AI records must never be treated as
+safe storage for arbitrary PHI.
+
+The selected hosting constraint for this project is IONOS shared hosting with
+synthetic/demo data only. Real clinic data requires a separately reviewed
+hosting product with the required agreements and controls; see
+[PRODUCTION_DESIGN.md](./PRODUCTION_DESIGN.md). A pseudonymous patient/case
+token does not by itself make linked schedules or case records de-identified.
+
+## Readiness summary
+
+- **Scheduling data model:** tables are ready for facility operating hours,
+  rooms, staff shifts/blocks, credentials/qualifications, individual rates,
+  candidate options, and room/staff reservations. The scheduler service,
+  overlap checks, booking UI, and operating data still need to be implemented
+  and configured.
+- **Authentication/authorization data model:** users, external IdP identity
+  links, facility memberships, role permissions, and audit event tables are
+  present. Actual sign-in/MFA and permission enforcement are not implemented
+  by SQL.
+- **HIPAA:** the schema includes supporting data-classification, access-audit,
+  retention, and incident metadata, but the project is **not HIPAA-ready for
+  production PHI** until the safeguards and organizational requirements above
+  are implemented, independently reviewed, and operationally tested.
+
 ## Table dictionary
 
 All primary keys are unsigned auto-incrementing `BIGINT`, unless noted. Fields
@@ -276,6 +392,15 @@ This preserves history when a preference-card revision later changes.
 | `clinical_staff_cost_rates` | Individual support-staff hourly cost. | Facility/staff/role, hourly cost and effective dates. |
 | `case_staffing_options` | Alternative candidate surgeon/team/time/room for a case. | Privilege-backed surgeon, preference-card revision, proposed slot, room, internal availability evaluation, recommendation/approval metadata. |
 | `case_staffing_option_members` | Qualified support staff in one candidate team. | Staff/role/qualification, internal availability evaluation, planned minutes and rate snapshot. |
+| `user_identities` | External authentication-provider identity mapping. | Local user, OIDC/SAML issuer and subject, active state; never stores passwords/tokens. |
+| `app_permissions` | Application permission catalog. | Stable resource/action code, description, data classification. |
+| `membership_role_permissions` | RBAC grants. | Facility membership role to permission mapping. |
+| `user_authentication_events` | Authentication audit metadata. | User, IdP, event, time, correlation and optional keyed IP hash. |
+| `data_access_audit_events` | Sensitive resource access log. | Actor/resource/action/purpose/outcome/correlation; no PHI payload. |
+| `data_retention_policies` | Tenant-approved retention rules. | Data category, retention duration, disposition, legal hold, approval. |
+| `data_disposition_events` | Retention/deletion job evidence. | Category, action, counts, run reference and outcome. |
+| `security_incidents` | Incident workflow metadata. | Protected incident-system reference, type, status and response times. |
+| `data_resource_classifications` | Data handling catalog. | Classification, encryption/audit requirements, retention category. |
 | `operating_rooms` | Facility operating-room catalog. | Room code/name/type, turnover buffer and active state. |
 | `facility_operating_hours` | Recurring facility hours. | ISO weekday, local open/close time, effective dates. |
 | `staff_availability_rules` | Recurring surgeon/support-staff hours. | Person, facility, ISO weekday, local available window, effective dates. |
@@ -358,10 +483,10 @@ ORDER BY run.generated_at DESC, run.run_number DESC;
 ## Current scope
 
 This is the initial schema and lookup layer, not an application migration or
-production-ready HIPAA control implementation. It does not include synthetic
-case generation, authentication/authorization enforcement, integration
-connectors, the scheduling service/manager UI, or production LLM configuration
-yet. Facility hours, rooms, staff shifts, credentials, rates, and reservations
-must be configured before using the scheduler. The next data milestone can add
-a deterministic synthetic-data generator for 500 cases and validate
-surgeon/item over- and under-use patterns against these tables.
+production-ready HIPAA control implementation. The current shared-hosting
+target is synthetic-only. It includes a deterministic 500-case generator and
+schema for identity/authorization metadata, but not
+application sign-in/permission enforcement, integration connectors, the
+scheduling service/manager UI, or production LLM configuration. Facility
+hours, rooms, staff shifts, credentials, rates, and reservations must be
+configured before using the scheduler.

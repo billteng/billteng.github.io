@@ -55,6 +55,110 @@ the field is explicitly a local calendar `DATE`.
 - `details`: optional redacted JSON metadata; never duplicate patient or
   credential data.
 
+### `user_identities`
+
+- `id`: local identity-link identifier.
+- `user_id`: local application user.
+- `issuer_url`: configured OIDC/SAML issuer, validated against an application
+  allowlist.
+- `subject_id`: opaque identity-provider subject.
+- `identity_provider_code`: configured identity-provider identifier.
+- `linked_at`: identity-link time.
+- `last_authenticated_at`: optional most recent successful authentication time.
+- `active`: whether this external identity link may be used.
+
+No passwords, MFA secrets, ID tokens, access tokens, or refresh tokens belong
+in this table. Authentication and MFA are performed by the configured identity
+provider.
+
+### `app_permissions`
+
+- `id`: permission identifier.
+- `permission_code`: stable resource/action permission code enforced by the
+  application.
+- `description`: permission meaning.
+- `data_classification`: handling level for application enforcement/review.
+- `active`: whether grants for this permission are currently valid.
+
+### `membership_role_permissions`
+
+- `role_id`: facility membership role.
+- `permission_id`: permission granted to that role.
+- `granted_at`: time this mapping was installed.
+
+### `user_authentication_events`
+
+- `id`: authentication-event identifier.
+- `user_id`: optional local account, null when identity resolution failed.
+- `issuer_url`, `identity_provider_code`: identity provider that reported the
+  event.
+- `event_code`: success/failure/logout/MFA/account lifecycle event code.
+- `occurred_at`: event time.
+- `correlation_id`: request trace identifier.
+- `source_ip_hash`: optional keyed hash for abuse analysis; not a raw IP or
+  credential.
+
+### `data_access_audit_events`
+
+- `id`: access-event identifier.
+- `organization_id`, `facility_id`, `user_id`: optional tenant, facility, and
+  actor references.
+- `occurred_at`: access time.
+- `action_code`: read/create/update/delete/export/denied action.
+- `resource_type`, `resource_id`: accessed resource type and optional internal
+  row ID; no clinical values.
+- `purpose_of_use`: controlled application purpose code.
+- `outcome_code`: success/denied/error result.
+- `correlation_id`: request trace identifier.
+- `source_ip_hash`: optional keyed hash; no raw address.
+- `details`: redacted metadata only; never request/response bodies, PHI, or
+  credentials.
+
+### `data_retention_policies`
+
+- `id`: retention policy identifier.
+- `organization_id`: tenant approving the policy.
+- `data_category`: application-defined data domain.
+- `retention_days`: approved retention duration.
+- `disposition_code`: delete/deidentify/archive action.
+- `legal_hold`: whether disposition is paused by an approved hold.
+- `effective_from`, `effective_to`: inclusive policy dates.
+- `approved_by_user_id`, `approved_at`: optional approver and approval time.
+- `created_at`: policy row creation time.
+
+### `data_disposition_events`
+
+- `id`: disposition evidence identifier.
+- `organization_id`: tenant whose data was processed.
+- `data_category`: data domain processed.
+- `disposition_code`: disposition performed.
+- `affected_record_count`: count reported by the job.
+- `completed_at`: completion time.
+- `executed_by_user_id`: optional job owner.
+- `change_reference`: approved job/run/ticket identifier without patient data.
+- `outcome_code`: application-defined completion result.
+
+### `security_incidents`
+
+- `id`: incident metadata identifier.
+- `organization_id`: optional tenant scope.
+- `incident_reference`: unique pointer to the protected incident-management
+  system; no PHI/evidence in this row.
+- `incident_type`, `status_code`: incident category and workflow state.
+- `detected_at`, `contained_at`, `closed_at`: incident response milestones.
+- `reporting_owner_user_id`: optional accountable owner.
+- `created_at`: record creation time.
+
+### `data_resource_classifications`
+
+- `id`: classification row identifier.
+- `resource_type`: application resource/table name.
+- `classification_code`: public/internal/confidential/restricted-PHI category.
+- `encryption_required`: handling requirement for the application/deployment.
+- `access_audit_required`: whether sensitive access should be logged.
+- `retention_category`: key for approved retention policy.
+- `handling_note`: safe-handling guidance; do not put real PHI here.
+
 ## Scheduling and clinical catalogs
 
 ### `specialties`

@@ -6,7 +6,7 @@ CREATE TABLE ref_staff_availability_statuses (
   label VARCHAR(80) NOT NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uq_ref_staff_availability_code (code)
-) ENGINE=InnoDB COMMENT='Lookup: external scheduler availability result captured for a staffing candidate.';
+) ENGINE=InnoDB COMMENT='Lookup: availability result captured for a staffing candidate.';
 
 CREATE TABLE ref_surgeon_rate_bases (
   id SMALLINT UNSIGNED NOT NULL AUTO_INCREMENT,
