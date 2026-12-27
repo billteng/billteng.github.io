@@ -8,6 +8,9 @@ optimization.
 
 - `sql/001_schema.sql` — tables, keys, constraints, indexes, and inline table/column comments.
 - `sql/002_reference_data.sql` — initial lookup values used by the schema.
+- `sql/003_case_costing.sql` — per-case estimate, labor rate, margin, and actual-cost tables.
+- `sql/004_staffing_cost_optimization.sql` — individual staff rates, credentials, and candidate team options.
+- `sql/005_internal_scheduler.sql` — operating-room calendars, staff availability, time-off, reservations, and internal scheduling options.
 - `sql/003_demo_data.sql` — deterministic fictitious tenant, surgeon, case, inventory, and AI demo records.
 - `docker-compose.yml` — local MariaDB service; initializes schema and lookups on first startup.
 - `.env.example` — environment-variable template for local Compose use.
@@ -27,9 +30,49 @@ docker-compose ps
 
 The service binds to `127.0.0.1` only. On the first start, the MariaDB image
 executes the mounted SQL files in filename order, creating all tables and
-inserting lookup rows. Initialization scripts run only when the data volume is
-empty; restarting preserves the database and does not re-seed it. To change the
-host port, set `MARIADB_PORT` in `.env`.
+inserting lookup rows, including the case-costing schema. Initialization
+scripts run only when the data volume is empty; restarting preserves the
+database and does not re-seed it. To change the host port, set `MARIADB_PORT`
+in `.env`.
+
+If the database volume already exists, apply the additive costing migration
+once:
+
+```sh
+docker-compose exec -T db sh -c \
+  'mariadb -u"$MARIADB_USER" -p"$MARIADB_PASSWORD" asc_inventory' \
+  < sql/003_case_costing.sql
+```
+
+This migration creates costing tables and reference data; it does not delete or
+rewrite existing records.
+
+Apply the staffing-comparison migration once after the costing migration:
+
+```sh
+docker-compose exec -T db sh -c \
+  'mariadb -u"$MARIADB_USER" -p"$MARIADB_PASSWORD" asc_inventory' \
+  < sql/004_staffing_cost_optimization.sql
+```
+
+This adds columns and tables without rewriting existing case or cost records.
+
+Apply the internal scheduler migration once after the staffing-comparison
+migration:
+
+```sh
+docker-compose exec -T db sh -c \
+  'mariadb -u"$MARIADB_USER" -p"$MARIADB_PASSWORD" asc_inventory' \
+  < sql/005_internal_scheduler.sql
+```
+
+The migration creates room records from existing `schedule_cases.room_code`
+values, imports surgeon reservations for scheduled, confirmed, or in-progress
+cases with a scheduled end time, and imports room reservations where a room
+code is present. Existing candidate availability is changed to `unknown` and
+the option marked `stale`, since it was not checked by the internal scheduler.
+Review active cases with missing end times and add their support-staff
+reservations before relying on conflict checks.
 
 ## Create the database
 
@@ -38,8 +81,15 @@ Run the SQL files in order with an account permitted to create a database:
 ```sh
 mariadb -u <database-user> -p < sql/001_schema.sql
 mariadb -u <database-user> -p asc_inventory < sql/002_reference_data.sql
+mariadb -u <database-user> -p asc_inventory < sql/003_case_costing.sql
 mariadb -u <database-user> -p asc_inventory < sql/003_demo_data.sql
+mariadb -u <database-user> -p asc_inventory < sql/004_staffing_cost_optimization.sql
+mariadb -u <database-user> -p asc_inventory < sql/005_internal_scheduler.sql
 ```
+
+For manual setup, apply `003_case_costing.sql` before the demo seed, then apply
+`004_staffing_cost_optimization.sql` and `005_internal_scheduler.sql`.
+Compose runs scripts in filename order during fresh initialization.
 
 The schema targets MariaDB 10.6+ with InnoDB. Table and selected column comments
 are also embedded in the SQL. The initial lookup seed is intended for a fresh
@@ -63,6 +113,84 @@ database.
    supporting inputs, review status, and proposed actions. Chat-backed schedule
    queries are represented by `assistant_conversations` and
    `assistant_messages`.
+6. `case_cost_runs` and `case_cost_lines` hold versioned pre-op estimates and
+   finalized post-op actuals, with labor rates, inventory costs, overhead, and
+   optional realized revenue.
+7. The internal scheduler uses room hours, staff work rules, time-off, room
+   blocks, and case reservations to evaluate candidate slots and avoid
+   double-bookings.
+
+## Per-case cost and margin
+
+The costing migration adds `case_costing_profiles` for effective-dated,
+facility/procedure target margins; `labor_cost_rates` and
+`procedure_labor_standards` for loaded hourly labor costs and planned staff
+minutes; and `case_labor_entries` for actual role-level minutes without
+requiring employee identity.
+
+Create an `estimate` run before surgery. Snapshot expected supply lines from
+the selected preference-card revision at their current estimated unit cost,
+planned labor from the effective procedure labor standards, and any applicable
+overhead/other direct costs into `case_cost_lines`. After the case, create an
+`actual` run using reconciled supply usage and waste, actual labor minutes, and
+other actual costs. Keep each run's quantities and rates as snapshots so later
+price/rate changes do not rewrite history. Finalized runs should be immutable;
+create a new numbered run to correct or restate one.
+
+`target_margin_rate` is a **gross margin**, not a markup. The suggested price is
+calculated as `total_cost / (1 - target_margin_rate)`. For example, a 20% target
+margin on $800 cost implies a $1,000 suggested price. Keep `actual_revenue_amount`
+separate: actual payer/contract revenue can differ from the suggested price.
+When revenue is known, realized margin is
+`(actual_revenue_amount - total_cost) / actual_revenue_amount`. A margin of 1.0
+is invalid; configure rates below 100% and within your approved policy (for
+example, 10%-30%).
+
+The database stores the source detail and snapshots; the application must
+calculate line totals, group them into the header totals, select effective
+profiles/rates, and finalize each run in a transaction. Inventory cost for an
+actual case should include consumed and wasted quantities, not returned
+unused stock. This is a costing foundation, not payer billing, reimbursement,
+or accounting software.
+
+## Comparing surgeon and support-team costs
+
+Role-level averages alone cannot show the cost difference between two doctors
+or two nurses in the same role. The staffing migration adds individual surgeon
+and support-staff rates, effective-dated facility/procedure privileges and
+qualifications, and `case_staffing_options` with members in
+`case_staffing_option_members`. Each candidate includes the preference-card
+revision, rate snapshots, and availability check result/reference from the internal scheduling service. A linked estimate run (`case_cost_runs.staffing_option_id`)
+can then capture the candidate's own inventory and labor costs.
+
+The internal scheduler uses `facility_operating_hours`,
+`staff_availability_rules`, `staff_unavailability`, room blocks, and active
+reservations to check proposed slots. Exclude candidates without a currently
+valid facility/procedure privilege or role qualification, and anyone who is
+not available for the full proposed slot. Among the remaining complete teams,
+rank by estimated total cost. The application must validate required roles
+and staff counts, verify that rates and credentials are effective on the case
+date, and re-check conflicts before confirmation. Treat an unknown or stale
+availability check as ineligible.
+
+This is a cost-only ranking **after** those operational eligibility checks; it
+does not assess clinical outcomes or determine whether a particular provider
+is appropriate for an individual patient's clinical needs. Store the
+recommendation reason/rule, present alternatives and cost breakdown to the
+admin, and require an authorized human to select an option. On approval, the
+application should update the case's selected option, surgeon, room, and time
+and create confirmed room/staff reservations in one transaction. Reconcile
+actual staffing and actual costs after surgery. Candidate options do not
+reserve resources until the admin confirms one.
+
+The schema is the internal scheduler's persistence layer; a scheduling service
+and manager UI still need to calculate candidate time slots, check interval
+overlaps, and commit bookings. To prevent two concurrent requests from
+double-booking a room or person, serialize confirmation by locking the
+resource rows in a transaction, then check active reservation overlaps before
+inserting reservations. Weekly hours use facility-local time and the
+facility's IANA time zone; case and reservation instants are UTC. This
+foundation does not replace credentialing workflows or clinical judgment.
 
 ## Table dictionary
 
@@ -88,7 +216,7 @@ definitions of every field.
 | `specialties` | Tenant-managed specialty catalog. | Tenant-scoped code/name and active state. |
 | `surgeons` | Surgeon directory. | Tenant-scoped `surgeon_code`, display name, optional specialty. |
 | `procedures` | Procedure catalog. | Tenant-scoped `procedure_code`, name, optional specialty. |
-| `schedule_cases` | Upcoming/completed procedure schedule and de-identified case context. | Facility, surgeon, procedure, status, optional source case ID/token and age-band lookup, scheduled/actual UTC times, room, source. |
+| `schedule_cases` | Upcoming/completed procedure schedule and de-identified case context. | Facility, surgeon, selected staffing option, internal room, procedure, status, optional source case ID/token and age-band lookup, scheduled/actual UTC times. |
 
 Do not load names, medical-record numbers, dates of birth, or other direct
 patient identifiers into the schedule. `patient_token` is optional and must be
@@ -135,6 +263,26 @@ This preserves history when a preference-card revision later changes.
 | `ai_recommendation_items` | Item-level proposed action and rationale. | Recommendation/item, optional supplier terms and purchase unit, current/proposed/order quantities, estimated cost, reason. |
 | `assistant_conversations` | User chat session and optional schedule context. | Facility/user, title, optional case, context-type lookup, start/last-message times. |
 | `assistant_messages` | Chat messages and model/tool metadata. | Conversation, role, content, provider/model/prompt version, JSON tool metadata, token counts, time. |
+| `case_costing_profiles` | Effective-dated target gross margin. | Facility/procedure, margin rate, currency, effective dates, creator. |
+| `labor_cost_rates` | Loaded staff cost by role. | Facility, role, hourly cost, currency, effective dates. |
+| `procedure_labor_standards` | Planned staffing for a procedure. | Facility/procedure/role, planned headcount and minutes per person, labor rate, effective dates. |
+| `case_labor_entries` | Per-case planned and actual labor time. | Case, labor role, planned/actual minutes, rate snapshot, source-system reference. |
+| `case_cost_runs` | Versioned per-case estimate or actual result. | Case, run type/status, cost totals, target margin, suggested price, optional actual revenue. |
+| `case_cost_lines` | Auditable cost components for a run. | Category, optional item/staff role/source record, quantity/unit-cost and rounded line total snapshots. |
+| `clinical_staff` | Non-surgeon workforce roster. | Tenant-scoped staff code/name and active flag. |
+| `surgeon_procedure_privileges` | Verified surgeon eligibility. | Facility/surgeon/procedure, active period, verification source and time. |
+| `clinical_staff_qualifications` | Verified support-staff role eligibility. | Facility/staff/role, optional procedure scope, active period and verification source. |
+| `surgeon_cost_rates` | Individual surgeon cost. | Facility/surgeon, hourly or per-case rate and effective dates. |
+| `clinical_staff_cost_rates` | Individual support-staff hourly cost. | Facility/staff/role, hourly cost and effective dates. |
+| `case_staffing_options` | Alternative candidate surgeon/team/time/room for a case. | Privilege-backed surgeon, preference-card revision, proposed slot, room, internal availability evaluation, recommendation/approval metadata. |
+| `case_staffing_option_members` | Qualified support staff in one candidate team. | Staff/role/qualification, internal availability evaluation, planned minutes and rate snapshot. |
+| `operating_rooms` | Facility operating-room catalog. | Room code/name/type, turnover buffer and active state. |
+| `facility_operating_hours` | Recurring facility hours. | ISO weekday, local open/close time, effective dates. |
+| `staff_availability_rules` | Recurring surgeon/support-staff hours. | Person, facility, ISO weekday, local available window, effective dates. |
+| `staff_unavailability` | Dated staff time-off/blocked intervals. | Person, facility, UTC interval, reason and creator. |
+| `operating_room_blocks` | Dated room closures. | Room, UTC interval, maintenance/closure reason. |
+| `room_reservations` | Held/confirmed room bookings. | Case, candidate option, room, UTC interval and reservation state. |
+| `case_staff_reservations` | Held/confirmed bookings for each assigned clinician. | Case, candidate option, surgeon or support staff, role, UTC interval and state. |
 
 Treat LLM prompts, completions, tool arguments, snapshots, and audit metadata as
 sensitive. Do not send or persist PHI unless the deployment has completed the
@@ -150,15 +298,17 @@ constraints or implement row-level security.
 
 ## Lookup tables
 
-Seed values are in `sql/002_reference_data.sql`. Add values through reviewed
-migrations rather than hard-coding display labels in application code.
+Core lookup values are in `sql/002_reference_data.sql`; costing lookup values
+are in `sql/003_case_costing.sql`; scheduler lookup values are in
+`sql/005_internal_scheduler.sql`. Add values through reviewed migrations rather
+than hard-coding display labels in application code.
 
 | Lookup table | Purpose and seeded codes |
 | --- | --- |
 | `ref_case_statuses` | `scheduled`, `confirmed`, `in_progress`, `completed`, `cancelled`, `no_show`. |
 | `ref_membership_roles` | `admin`, `manager`, `inventory`, `clinician`, `analyst`. |
 | `ref_age_bands` | `under_18`, `18_34`, `35_49`, `50_64`, `65_plus`, `unknown`. |
-| `ref_unit_of_measures` | `each`, `box`, `pack`, `mL`, `L`, `g`, `kg`, `cm`, `m`. |
+| `ref_unit_of_measures` | `each`, `box`, `pack`, `mL`, `L`, `g`, `kg`, `cm`, `m`; costing migration adds `minute` and `hour`. |
 | `ref_item_categories` | `consumable`, `implant`, `instrument`, `pharmaceutical`, `protective_equipment`, `other`. |
 | `ref_inventory_location_types` | `central_store`, `operating_room`, `sterile_core`, `consignment`, `other`. |
 | `ref_inventory_transaction_types` | `receipt`, `case_issue`, `case_return`, `waste`, `transfer_in`, `transfer_out`, `adjustment_in`, `adjustment_out`; `quantity_sign` states expected delta sign. |
@@ -170,12 +320,48 @@ migrations rather than hard-coding display labels in application code.
 | `ref_preference_revision_statuses` | `draft`, `active`, `retired`. |
 | `ref_preference_card_source_types` | `manual`, `imported`, `ai_proposed`. |
 | `ref_assistant_context_types` | `general`, `schedule`, `preference_card`, `inventory`. |
+| `ref_cost_categories` | `inventory`, `labor`, `facility_overhead`, `other`. |
+| `ref_cost_run_types` | `estimate`, `actual`. |
+| `ref_cost_run_statuses` | `draft`, `finalized`, `superseded`. |
+| `ref_labor_roles` | `surgeon`, `anesthesiologist`, `crna`, `rn`, `scrub_technician`, `surgical_assistant`, `other_clinical`, `nonclinical`. |
+| `ref_staff_availability_statuses` | `available`, `unavailable`, `unknown`. |
+| `ref_surgeon_rate_bases` | `hourly`, `per_case`. |
+| `ref_staffing_option_statuses` | `candidate`, `recommended`, `selected`, `rejected`, `stale`. |
+| `ref_schedule_reservation_statuses` | `held`, `confirmed`, `released`, `cancelled`. |
+
+To inspect all estimate/actual runs for a case, query `case_cost_runs` joined to
+its run-type and status lookups:
+
+```sql
+SELECT
+  run_type.code AS run_type,
+  run.run_number,
+  run_status.code AS status,
+  run.currency_code,
+  run.inventory_cost,
+  run.labor_cost,
+  run.facility_overhead_cost,
+  run.other_cost,
+  run.total_cost,
+  run.target_margin_rate,
+  run.suggested_price,
+  run.actual_revenue_amount,
+  run.generated_at,
+  run.finalized_at
+FROM case_cost_runs AS run
+JOIN ref_cost_run_types AS run_type ON run_type.id = run.cost_run_type_id
+JOIN ref_cost_run_statuses AS run_status ON run_status.id = run.cost_run_status_id
+WHERE run.schedule_case_id = ?
+ORDER BY run.generated_at DESC, run.run_number DESC;
+```
 
 ## Current scope
 
 This is the initial schema and lookup layer, not an application migration or
 production-ready HIPAA control implementation. It does not include synthetic
 case generation, authentication/authorization enforcement, integration
-connectors, or production LLM configuration yet. The next data milestone can
-add a deterministic synthetic-data generator for 500 cases and validate
+connectors, the scheduling service/manager UI, or production LLM configuration
+yet. Facility hours, rooms, staff shifts, credentials, rates, and reservations
+must be configured before using the scheduler. The next data milestone can add
+a deterministic synthetic-data generator for 500 cases and validate
 surgeon/item over- and under-use patterns against these tables.

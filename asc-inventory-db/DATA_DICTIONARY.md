@@ -90,6 +90,10 @@ the field is explicitly a local calendar `DATE`.
 - `id`: internal case identifier.
 - `organization_id`, `facility_id`: tenant and scheduled site.
 - `surgeon_id`, `procedure_id`: assigned surgeon and planned procedure.
+- `selected_staffing_option_id`: optional administrator-approved candidate
+  team; null until a staffing option is selected.
+- `operating_room_id`: optional selected internal operating room; `room_code`
+  remains for source-system compatibility.
 - `case_status_id`: lifecycle status lookup.
 - `external_case_id`: optional source schedule identifier; must not contain
   patient identifiers.
@@ -132,7 +136,8 @@ the field is explicitly a local calendar `DATE`.
 - `id`: unit lookup identifier.
 - `code`: canonical unit code.
 - `label`: display unit.
-- `dimension`: physical dimension such as count, mass, volume, or length.
+- `dimension`: physical dimension such as count, mass, volume, length, or time.
+  The case-costing migration adds `minute` and `hour`.
 
 ### `ref_item_categories`
 
@@ -204,6 +209,58 @@ the field is explicitly a local calendar `DATE`.
 - `code`: stable context category (`general`, `schedule`, `preference_card`,
   or `inventory`).
 - `label`: display context.
+
+### `ref_cost_categories`
+
+- `id`: cost-category lookup identifier.
+- `code`: stable category: `inventory`, `labor`, `facility_overhead`, or `other`.
+- `label`: display category.
+
+### `ref_cost_run_types`
+
+- `id`: cost-run type identifier.
+- `code`: `estimate` for a pre-op estimate or `actual` for post-op cost.
+- `label`: display type.
+
+### `ref_cost_run_statuses`
+
+- `id`: cost-run status identifier.
+- `code`: `draft`, `finalized`, or `superseded`.
+- `label`: display status.
+
+### `ref_labor_roles`
+
+- `id`: labor-role identifier.
+- `code`: stable staffing role code.
+- `label`: display role.
+- `active`: whether the role is available for new rates/entries.
+
+### `ref_staff_availability_statuses`
+
+- `id`: availability lookup identifier.
+- `code`: `available`, `unavailable`, or `unknown`, as reported by the external
+  scheduling system.
+- `label`: display status.
+
+An `unknown` result is not eligible for cost ranking.
+
+### `ref_surgeon_rate_bases`
+
+- `id`: surgeon-rate basis identifier.
+- `code`: `hourly` or `per_case`.
+- `label`: display basis.
+
+### `ref_staffing_option_statuses`
+
+- `id`: staffing-option state identifier.
+- `code`: `candidate`, `recommended`, `selected`, `rejected`, or `stale`.
+- `label`: display state.
+
+### `ref_schedule_reservation_statuses`
+
+- `id`: reservation-status lookup identifier.
+- `code`: `held`, `confirmed`, `released`, or `cancelled`.
+- `label`: display status.
 
 ## Supply catalog and inventory
 
@@ -448,4 +505,333 @@ the field is explicitly a local calendar `DATE`.
   raw PHI.
 - `token_input_count`, `token_output_count`: optional model token counts.
 - `created_at`: message insertion time.
+
+## Case cost and pricing
+
+### `case_costing_profiles`
+
+- `id`: internal pricing-profile identifier.
+- `organization_id`, `facility_id`, `procedure_id`: tenant, facility, and
+  procedure to which the profile applies.
+- `target_margin_rate`: gross margin fraction from zero (inclusive) to less
+  than one; `0.2000` means 20%.
+- `currency_code`: ISO 4217 currency for profile-derived prices.
+- `effective_from`, `effective_to`: inclusive calendar dates for the policy.
+- `active`: whether the profile can be selected for new cost runs.
+- `created_by_user_id`: optional policy author.
+- `created_at`: profile creation time.
+
+The application must choose the active profile whose effective period contains
+the case's scheduled date and avoid overlapping periods for the same
+facility/procedure.
+
+### `labor_cost_rates`
+
+- `id`: internal labor-rate identifier.
+- `organization_id`, `facility_id`: tenant and facility.
+- `labor_role_id`: staff role.
+- `hourly_cost`: loaded cost per hour, including the organization's chosen
+  benefits/burden assumptions.
+- `currency_code`: ISO 4217 currency.
+- `effective_from`, `effective_to`: inclusive dates for the rate.
+- `created_at`: rate creation time.
+
+### `procedure_labor_standards`
+
+- `id`: internal staffing-standard identifier.
+- `organization_id`, `facility_id`, `procedure_id`: tenant, facility, and
+  procedure.
+- `labor_role_id`: staff role expected for the procedure.
+- `labor_cost_rate_id`: hourly rate used by this standard.
+- `planned_staff_count`: number of staff expected in this role.
+- `planned_minutes`: expected minutes per staff member for the case.
+- `effective_from`, `effective_to`: inclusive dates for the standard.
+
+### `case_labor_entries`
+
+- `id`: internal case-labor record identifier.
+- `organization_id`: owning tenant.
+- `schedule_case_id`: case whose staff time is being recorded.
+- `labor_role_id`: role for the recorded time.
+- `surgeon_id`, `clinical_staff_id`: optional actual person reference; at most
+  one may be set.
+- `labor_cost_rate_id`: optional source hourly rate.
+- `surgeon_cost_rate_id`, `clinical_staff_cost_rate_id`: optional
+  person-specific rate records.
+- `rate_basis_id`: optional hourly/per-case basis for a person-specific surgeon
+  rate.
+- `planned_minutes`: optional case-specific planned time.
+- `actual_minutes`: actual duration to cost; actual staff count can be
+  represented by multiple entries for the same role.
+- `hourly_cost_snapshot`: optional captured loaded hourly cost used for costing.
+- `rate_amount_snapshot`: optional person-specific rate captured at costing
+  time, hourly or per-case according to `rate_basis_id`.
+- `currency_code`: currency for the captured rate.
+- `source_system`, `source_entry_id`: optional source and idempotency key from a
+  staffing/timekeeping system.
+- `occurred_at`: optional time associated with the entry.
+- `created_at`: row insertion time.
+
+No employee name or identifier is required for this cost model.
+
+### `case_cost_runs`
+
+- `id`: internal cost-run identifier.
+- `organization_id`, `schedule_case_id`: tenant and surgery case.
+- `staffing_option_id`: optional candidate team whose estimate this run prices;
+  null for an unassigned baseline run.
+- `cost_run_type_id`: estimate or actual lookup.
+- `cost_run_status_id`: draft, finalized, or superseded lookup.
+- `case_costing_profile_id`: optional margin policy used for the run.
+- `run_number`: increasing sequence for each case and run type.
+- `currency_code`: currency for every amount in this run.
+- `inventory_cost`, `labor_cost`, `facility_overhead_cost`, `other_cost`:
+  category totals copied from cost lines.
+- `total_cost`: sum of the category totals.
+- `target_margin_rate`: optional margin policy snapshot.
+- `suggested_price`: optional target price snapshot, calculated as
+  `total_cost / (1 - target_margin_rate)`.
+- `actual_revenue_amount`: optional realized/recognized revenue imported from
+  an authorized finance source; it is not the suggested price.
+- `generated_at`: calculation time.
+- `finalized_at`: optional time the run was frozen.
+- `created_by_user_id`: optional initiating user.
+
+For known revenue, realized gross margin is
+`(actual_revenue_amount - total_cost) / actual_revenue_amount`; derive it in the
+application/report rather than confusing it with the target margin.
+
+### `case_cost_lines`
+
+- `id`: internal cost-line identifier.
+- `organization_id`: owning tenant.
+- `case_cost_run_id`: parent estimate or actual run.
+- `line_number`: stable ordering within the run.
+- `cost_category_id`: inventory, labor, facility overhead, or other lookup.
+- `item_id`: optional supply item reference.
+- `labor_role_id`: optional staff role reference.
+- `surgeon_id`: optional surgeon associated with a surgeon-specific estimate
+  line.
+- `unit_id`: optional unit for the quantity (for example each, minute, or hour).
+- `case_supply_usage_id`: optional source usage summary for actual supply cost.
+- `case_labor_entry_id`: optional source actual labor entry.
+- `staffing_option_member_id`: optional candidate team member associated with
+  an estimate line.
+- `description`: human-readable cost component.
+- `quantity`: non-negative quantity in `unit_id`.
+- `unit_cost`: non-negative snapped cost per line unit.
+- `line_total`: non-negative rounded currency amount used in run totals.
+- `source_reference`: optional external source record identifier.
+
+Estimate lines can be linked to expected card supplies and labor standards by
+the application. Actual supply lines should reflect consumed plus wasted stock;
+unused returns are excluded. Actual labor lines use actual minutes and the
+captured hourly rate. Keep the line and run currency consistent.
+
+### `clinical_staff`
+
+- `id`: internal non-surgeon workforce identifier.
+- `organization_id`: owning tenant.
+- `staff_code`: tenant-unique roster identifier.
+- `display_name`: workforce display name.
+- `active`: whether the person may be considered for new candidate teams.
+- `created_at`, `updated_at`: row creation and last-update times.
+
+### `surgeon_procedure_privileges`
+
+- `id`: verified privilege record identifier.
+- `organization_id`, `facility_id`: tenant and facility where privilege applies.
+- `surgeon_id`, `procedure_id`: privileged surgeon/procedure pairing.
+- `active`: whether this privilege record remains valid.
+- `effective_from`, `effective_to`: inclusive validity period.
+- `verified_at`: time credentialing/privileging was last checked.
+- `verification_source`: authoritative credentialing source or reviewer.
+- `verification_reference`: optional identifier in that source.
+- `created_at`: row creation time.
+
+### `clinical_staff_qualifications`
+
+- `id`: verified qualification identifier.
+- `organization_id`, `facility_id`: tenant and facility.
+- `clinical_staff_id`: support-team member.
+- `labor_role_id`: qualified staffing role.
+- `procedure_id`: optional procedure-specific qualification; null means the
+  role qualification is general for the facility.
+- `active`: whether the qualification remains valid.
+- `effective_from`, `effective_to`: inclusive validity period.
+- `verified_at`: last verification time.
+- `verification_source`, `verification_reference`: source and optional source
+  record identifier.
+
+### `surgeon_cost_rates`
+
+- `id`: surgeon rate identifier.
+- `organization_id`, `facility_id`, `surgeon_id`: owning tenant, facility, and
+  surgeon.
+- `rate_basis_id`: hourly or fixed per-case compensation basis.
+- `rate_amount`: hourly cost or one-case cost according to the basis.
+- `currency_code`: ISO 4217 currency.
+- `effective_from`, `effective_to`: inclusive rate validity period.
+- `created_at`: row creation time.
+
+### `clinical_staff_cost_rates`
+
+- `id`: support-staff rate identifier.
+- `organization_id`, `facility_id`, `clinical_staff_id`: tenant, facility, and
+  workforce member.
+- `labor_role_id`: role for this cost rate.
+- `hourly_cost`: individual loaded labor cost per hour.
+- `currency_code`: ISO 4217 currency.
+- `effective_from`, `effective_to`: inclusive rate validity period.
+- `created_at`: row creation time.
+
+### `case_staffing_options`
+
+- `id`: candidate team option identifier.
+- `organization_id`, `schedule_case_id`: tenant and case being evaluated.
+- `proposed_start_utc`, `proposed_end_utc`: candidate slot in UTC; evaluate
+  against the facility's local operating hours.
+- `operating_room_id`: candidate room.
+- `option_number`: case-local candidate sequence.
+- `option_status_id`: candidate/recommended/selected/rejected/stale lookup.
+- `surgeon_id`: candidate surgeon.
+- `surgeon_procedure_privilege_id`: verified facility/procedure privilege
+  supporting eligibility.
+- `preference_card_revision_id`: optional card revision for this surgeon and
+  case; affects estimated supply cost.
+- `surgeon_availability_status_id`: internal scheduler result; only `available`
+  is eligible.
+- `availability_source`, `availability_checked_at`: internal scheduling
+  service and check time.
+- `availability_reference`: optional internal evaluation/request ID.
+- `surgeon_cost_rate_id`, `surgeon_rate_basis_id`: effective rate record and
+  compensation basis.
+- `surgeon_rate_amount_snapshot`: rate copied into the candidate evaluation.
+- `surgeon_planned_minutes`: planned surgeon time used for hourly costing and
+  schedule comparison.
+- `currency_code`: currency used by the candidate cost estimate.
+- `evaluated_at`: candidate evaluation time.
+- `recommendation_reason`, `recommended_by_rule`: explanation and versioned
+  application ranking-rule identifier.
+- `selected_by_user_id`, `selected_at`, `selection_note`: optional admin
+  approval actor, time, and rationale.
+- `created_at`: row creation time.
+
+### `case_staffing_option_members`
+
+- `id`: candidate support-staff member assignment identifier.
+- `organization_id`: owning tenant.
+- `staffing_option_id`: candidate team option.
+- `clinical_staff_id`: proposed support-team member.
+- `labor_role_id`: role in this candidate team.
+- `clinical_staff_qualification_id`: verified qualification record.
+- `clinical_staff_cost_rate_id`: effective individual rate record.
+- `availability_status_id`: internal scheduler status; only `available` is
+  eligible for cost ranking.
+- `availability_source`, `availability_checked_at`: internal scheduling
+  service and snapshot time.
+- `availability_reference`: optional internal evaluation/request ID.
+- `planned_minutes`: planned time for this role assignment.
+- `hourly_cost_snapshot`: individual hourly cost copied into this candidate.
+- `estimated_labor_cost`: rounded estimated amount for this team member.
+
+## Internal scheduling
+
+### `operating_rooms`
+
+- `id`: internal room identifier.
+- `organization_id`, `facility_id`: owning tenant and facility.
+- `room_code`: facility-unique room identifier.
+- `room_name`: display name.
+- `room_type`: optional room category.
+- `turnover_minutes`: buffer reserved after the procedure for cleaning/setup.
+- `active`: whether the room can receive new bookings.
+- `created_at`, `updated_at`: row creation and last-update times.
+
+### `facility_operating_hours`
+
+- `id`: operating-hours rule identifier.
+- `organization_id`, `facility_id`: tenant and facility.
+- `day_of_week`: ISO weekday, Monday=1 through Sunday=7, in facility-local time.
+- `opens_at`, `closes_at`: local facility opening interval; overnight intervals
+  must be split across weekdays.
+- `effective_from`, `effective_to`: inclusive dates when the rule applies.
+- `active`: whether the rule is used for new schedule checks.
+
+Use the facility's IANA `time_zone` to translate weekly local hours into UTC
+intervals when evaluating cases and reservations.
+
+### `staff_availability_rules`
+
+- `id`: recurring availability rule identifier.
+- `organization_id`, `facility_id`: tenant and facility.
+- `surgeon_id`, `clinical_staff_id`: exactly one person whose working window is
+  described.
+- `day_of_week`: ISO weekday, Monday=1 through Sunday=7, in facility-local time.
+- `available_from`, `available_to`: local working window; overnight shifts
+  should be split across weekdays.
+- `effective_from`, `effective_to`: inclusive dates when the rule applies.
+- `active`: whether the rule is used for scheduling.
+- `source_reference`: optional workforce-system/source identifier.
+- `created_at`: row creation time.
+
+No active rule means the person is not schedulable for that facility.
+
+### `staff_unavailability`
+
+- `id`: dated staff block identifier.
+- `organization_id`, `facility_id`: tenant and facility.
+- `surgeon_id`, `clinical_staff_id`: exactly one blocked person.
+- `unavailable_from_utc`, `unavailable_to_utc`: blocked UTC interval.
+- `reason_code`: leave, training, personal block, or another application
+  category.
+- `note`: optional administrative detail.
+- `created_by_user_id`: optional user who entered the block.
+- `created_at`: row creation time.
+
+### `operating_room_blocks`
+
+- `id`: room block identifier.
+- `organization_id`, `facility_id`, `operating_room_id`: tenant, facility, and
+  blocked room.
+- `blocked_from_utc`, `blocked_to_utc`: maintenance/closure UTC interval.
+- `reason_code`: maintenance, cleaning, or another application category.
+- `note`: optional administrative detail.
+- `created_by_user_id`: optional user who entered the block.
+- `created_at`: row creation time.
+
+### `room_reservations`
+
+- `id`: room-booking identifier.
+- `organization_id`, `facility_id`: tenant and facility.
+- `schedule_case_id`, `staffing_option_id`: booked case and optional candidate;
+  candidate is null for reservations imported from existing schedule rows.
+- `operating_room_id`: booked room.
+- `reservation_status_id`: held, confirmed, released, or cancelled state.
+- `reserved_from_utc`, `reserved_to_utc`: UTC interval including any setup or
+  turnover buffer.
+- `hold_expires_at`: optional expiration for a temporary hold.
+- `created_by_user_id`: optional booking actor.
+- `created_at`, `updated_at`: booking creation and last-update times.
+
+### `case_staff_reservations`
+
+- `id`: individual staff-booking identifier.
+- `organization_id`, `facility_id`: tenant and facility.
+- `schedule_case_id`, `staffing_option_id`: booked case and optional candidate
+  option; candidate is null for imported pre-existing assignments.
+- `staffing_option_member_id`: optional support-staff assignment from the
+  candidate team.
+- `surgeon_id`, `clinical_staff_id`: exactly one booked person.
+- `labor_role_id`: role for the reservation.
+- `reservation_status_id`: held, confirmed, released, or cancelled state.
+- `reserved_from_utc`, `reserved_to_utc`: UTC time the person is committed.
+- `hold_expires_at`: optional expiration for a temporary hold.
+- `created_by_user_id`: optional booking actor.
+- `created_at`, `updated_at`: booking creation and last-update times.
+
+Scheduling code must re-check active reservations and dated blocks inside a
+transaction before confirmation. The schema stores intervals and indexes them
+for overlap queries; MariaDB does not enforce non-overlapping intervals by
+itself.
 
